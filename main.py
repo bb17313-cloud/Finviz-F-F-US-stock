@@ -253,7 +253,7 @@ def fetch_stock_news(ticker):
     return result
 
 
-def send_telegram_message(message, parse_mode="HTML"):
+def send_telegram_message(message, parse_mode="HTML", reply_markup=None):
     if not BOT_TOKEN or not CHAT_ID:
         print("❌ خطأ: لم يتم العثور على إعدادات BOT_TOKEN أو CHAT_ID.")
         return False
@@ -265,6 +265,9 @@ def send_telegram_message(message, parse_mode="HTML"):
         "parse_mode": parse_mode,
         "disable_web_page_preview": True,
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
     try:
         response = requests.post(url, json=payload, timeout=15)
         if response.status_code != 200:
@@ -666,22 +669,33 @@ def build_summary_report(session_key, session_title, signals_data, state):
 
     current_tickers = [item["ticker"] for item in top_20]
 
-    lines = [
-        f"⏱️ <b>{session_title} · آخر 3 دقائق · {time_sa} بتوقيت السعودية</b>\n"
-    ]
+    # إرسال العنوان أولاً
+    header = f"⏱️ <b>{session_title} · آخر 3 دقائق · {time_sa} بتوقيت السعودية</b>"
+    send_telegram_message(header)
 
+    # إرسال كل سهم لوحده مع الزرين
     for idx, item in enumerate(top_20, 1):
         t = item["ticker"]
-        tv_url = f"https://www.tradingview.com/chart/?symbol={t}"
         ch_str = item["change_str"]
-
         is_new = t not in last_summary_set
         new_mark = " 🆕" if is_new else ""
 
-        lines.append(f"{idx}. <a href='{tv_url}'>{t}</a> {ch_str} · ${item['price']:.2f}{new_mark}")
+        text = f"{idx}. <b>{t}</b> {ch_str} · ${item['price']:.2f}{new_mark}"
+
+        reply_markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "تحليل البوت", "url": f"https://t.me/maindash1bot?start={t}"},
+                    {"text": "TradingView", "url": f"https://www.tradingview.com/chart/?symbol={t}"}
+                ]
+            ]
+        }
+
+        send_telegram_message(text, reply_markup=reply_markup)
+        time.sleep(0.4)
 
     state["last_summary_tickers"] = current_tickers
-    return "\n".join(lines)
+    return "sent"
 
 
 def run_individual_alerts(session_name, signals_data, state, deadline=None):
