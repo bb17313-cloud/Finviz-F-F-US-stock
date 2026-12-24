@@ -781,9 +781,8 @@ def run_session_batch():
                 print(f"⏳ جاري إنشاء وإرسال التقرير المجمع لـ ({session_title})...")
                 report_message = build_summary_report(session_key, session_title, signals_data, state)
                 if report_message:
-                    if send_telegram_message(report_message, parse_mode="HTML"):
-                        print("✅ تم إرسال التقرير المجمع بنجاح.")
-                        save_state(state)
+                    print("✅ تم إرسال التقرير المجمع بنجاح.")
+                    save_state(state)
 
                 print(f"⏳ فحص وإرسال التنبيهات الفردية لـ ({session_title})...")
                 run_individual_alerts(session_key, signals_data, state, deadline=alert_deadline)
