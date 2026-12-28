@@ -642,7 +642,8 @@ def fetch_all_signals():
 
 
 def build_summary_report(session_key, session_title, signals_data, state):
-    last_summary_set = set(state.get("last_summary_tickers", []))
+    last_summary_list = state.get("last_summary_tickers", [])
+    last_summary_set = set(last_summary_list)
     seen_tickers = set()
 
     gainers = filter_signal_stocks(signals_data.get("ta_topgainers", []), session_key, positive_only=True)
@@ -674,10 +675,15 @@ def build_summary_report(session_key, session_title, signals_data, state):
     final_list.sort(key=lambda x: x["change"], reverse=True)
     top_20 = final_list[:20]
 
+    current_tickers = [item["ticker"] for item in top_20]
+
+    # الخيار الأول: إذا كانت القائمة مطابقة تماماً للسابق بدون تغيير في الترتيب أو إضافة سهم جديد، لا يرسل شيئاً
+    if current_tickers == last_summary_list:
+        print("ℹ️ لا يوجد تغيير في قائمة التقرير المجمع (لا سهم جديد ولا تغيير ترتيب)؛ لن يتم الإرسال.")
+        return None
+
     sa_tz = pytz.timezone("Asia/Riyadh")
     time_sa = datetime.now(sa_tz).strftime("%I:%M %p")
-
-    current_tickers = [item["ticker"] for item in top_20]
 
     # إرسال العنوان أولاً
     header = f"⏱️ <b>{session_title} · آخر 3 دقائق · {time_sa} بتوقيت السعودية</b>"
@@ -791,7 +797,7 @@ def run_session_batch():
             try:
                 signals_data = fetch_all_signals()
 
-                print(f"⏳ جاري إنشاء وإرسال التقرير المجمع لـ ({session_title})...")
+                print(f"⏳ جاري فحص التقرير المجمع لـ ({session_title})...")
                 report_message = build_summary_report(session_key, session_title, signals_data, state)
                 if report_message:
                     print("✅ تم إرسال التقرير المجمع بنجاح.")
