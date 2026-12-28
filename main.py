@@ -1,5 +1,4 @@
 import os
-import io
 import json
 import time
 import random
@@ -10,14 +9,6 @@ import pytz
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-
-import yfinance as yf
-import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle
-from matplotlib.gridspec import GridSpec
 
 try:
     from deep_translator import GoogleTranslator
@@ -288,334 +279,6 @@ def send_telegram_message(message, parse_mode="HTML", reply_markup=None):
         return False
 
 
-def send_telegram_photo(photo_buf, caption="", parse_mode="HTML", reply_markup=None):
-    if not BOT_TOKEN or not CHAT_ID:
-        print("❌ خطأ: لم يتم العثور على إعدادات BOT_TOKEN أو CHAT_ID.")
-        return False
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    files = {"photo": ("ai_charts.png", photo_buf, "image/png")}
-    data = {"chat_id": CHAT_ID}
-    if caption:
-        data["caption"] = caption
-        data["parse_mode"] = parse_mode
-    if reply_markup:
-        data["reply_markup"] = json.dumps(reply_markup)
-
-    try:
-        response = requests.post(url, data=data, files=files, timeout=30)
-        if response.status_code != 200:
-            print(f"❌ فشل إرسال صورة التلغرام: {response.text}")
-            return False
-        return True
-    except Exception as e:
-        print(f"❌ خطأ أثناء إرسال صورة التلغرام: {e}")
-        return False
-
-
-# =====================================================================
-# === إضافة فقط: شارتات AI الثلاثة (1H + 4H + Weekly) في صفحة واحدة ===
-# =====================================================================
-def compute_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return (100 - (100 / (1 + rs))).fillna(50.0)
-
-
-def fetch_true_prepost_price(ticker):
-    try:
-        url = (
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
-            f"?range=1d&interval=1m&includePrePost=true&_={int(time.time())}"
-        )
-        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
-        if r.status_code == 200:
-            res = r.json()["chart"]["result"][0]
-            meta = res.get("meta", {})
-            ts_list = res.get("timestamp", [])
-            closes = res["indicators"]["quote"][0]["close"]
-            for t, c in zip(reversed(ts_list), reversed(closes)):
-                if c is not None and c > 0:
-                    periods = meta.get("currentTradingPeriod", {})
-                    pre_p = periods.get("pre", {})
-                    post_p = periods.get("post", {})
-                    if pre_p.get("start", 0) <= t < pre_p.get("end", 0):
-                        tag = "PRE"
-                    elif post_p.get("start", 0) <= t < post_p.get("end", 0):
-                        tag = "AFTER"
-                    else:
-                        tag = "LIVE"
-                    return float(c), tag
-    except Exception as e:
-        print(f"⚠️ PrePost Price Error ({ticker}): {e}")
-    return None, None
-
-
-def _draw_single_ai_panel(fig, outer_slot, ticker, cfg, live_p, live_tag_str):
-    df = yf.Ticker(ticker).history(period=cfg["period"], interval=cfg["interval"])
-    if df is None or df.empty:
-        return False
-
-    if cfg["resample"]:
-        df = df.resample(cfg["resample"]).agg({
-            "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
-        }).dropna()
-
-    if live_p is not None and not df.empty:
-        df.iloc[-1, df.columns.get_loc("Close")] = live_p
-        df.iloc[-1, df.columns.get_loc("High")] = max(float(df["High"].iloc[-1]), live_p)
-        df.iloc[-1, df.columns.get_loc("Low")] = min(float(df["Low"].iloc[-1]), live_p)
-
-    df["RSI"] = compute_rsi(df["Close"], 14)
-    df = df.tail(cfg["bars"]).copy()
-    if len(df) < 15:
-        return False
-
-    opens = df["Open"].values
-    highs = df["High"].values
-    lows = df["Low"].values
-    closes = df["Close"].values
-    volumes = df["Volume"].values
-    rsi_vals = df["RSI"].values
-    n = len(df)
-    xs = list(range(n))
-
-    last_close = float(closes[-1])
-    last_open = float(opens[-1])
-    last_high = float(highs[-1])
-    last_low = float(lows[-1])
-    prev_close = float(closes[-2]) if n >= 2 else last_close
-    chg_val = last_close - prev_close
-    chg_pct = (chg_val / prev_close * 100.0) if prev_close else 0.0
-    last_rsi = float(rsi_vals[-1])
-
-    price_max = float(highs.max())
-    price_min = float(lows.min())
-    price_range = max(price_max - price_min, 1e-6)
-
-    raw_supply, raw_demand = [], []
-    win = 3
-    for i in range(win, n - win):
-        if highs[i] == max(highs[i - win:i + win + 1]):
-            raw_supply.append(float(highs[i]))
-        if lows[i] == min(lows[i - win:i + win + 1]):
-            raw_demand.append(float(lows[i]))
-
-    def merge_levels(levels, min_gap, desc=True):
-        levels = sorted(levels, reverse=desc)
-        merged = []
-        for lv in levels:
-            if not merged or abs(merged[-1] - lv) >= min_gap:
-                merged.append(lv)
-        return merged
-
-    min_gap = price_range * 0.075
-    resistances = merge_levels([lv for lv in raw_supply if lv > last_close * 1.005], min_gap, desc=False)[:2]
-    supports = merge_levels([lv for lv in raw_demand if lv < last_close * 0.995], min_gap, desc=True)[:3]
-
-    if not resistances:
-        step = max(price_range * 0.12, last_close * 0.02)
-        resistances = [round(last_close + step, 2), round(last_close + step * 2, 2)]
-    elif len(resistances) == 1:
-        step = max(price_range * 0.12, last_close * 0.02)
-        resistances.append(round(resistances[0] + step, 2))
-    if not supports:
-        supports = [round(price_min, 2)]
-
-    # === خط الاتجاه الهابط الواقعي (يعتمد على القمم المحورية بدون اختراق خاطئ) ===
-    trendline = None
-    breakout_pt = None
-    pivot_highs = []
-    win_p = 3 if cfg["label"] == "Weekly" else 2
-    for i in range(win_p, n - win_p):
-        if highs[i] == max(highs[i - win_p : i + win_p + 1]):
-            pivot_highs.append((i, float(highs[i])))
-
-    best_score = -1
-    best_line = None
-    for a in range(len(pivot_highs)):
-        i1, y1 = pivot_highs[a]
-        for b in range(a + 1, len(pivot_highs)):
-            i2, y2 = pivot_highs[b]
-            if i2 - i1 < 4 or y2 >= y1:
-                continue  # نريد ترند هابط حقيقي فقط
-            slope = (y2 - y1) / (i2 - i1)
-            broken_inside = False
-            touches = 0
-            tol = price_range * 0.03
-            for j in range(i1, i2 + 1):
-                line_y = y1 + slope * (j - i1)
-                if closes[j] > line_y + tol:
-                    broken_inside = True
-                    break
-                if abs(highs[j] - line_y) <= tol:
-                    touches += 1
-            if broken_inside:
-                continue
-            score = (touches * 10) + i2
-            if score > best_score:
-                best_score = score
-                best_line = (i1, y1, slope)
-
-    if best_line:
-        i1, y1, slope = best_line
-        end_idx = n - 1
-        end_val = y1 + slope * (end_idx - i1)
-        trendline = (i1, y1, end_idx, end_val)
-        for j in range(i1 + 3, n):
-            line_y = y1 + slope * (j - i1)
-            if closes[j] > line_y and closes[j - 1] <= (y1 + slope * (j - 1 - i1)):
-                breakout_pt = (j, float(line_y))
-                break
-
-    bg_color = "#0b0f19"
-    grid_color = "#1c2230"
-    text_color = "#d1d5db"
-    up_color = "#22c55e"
-    down_color = "#ef4444"
-
-    # تقسيم كل شارت إلى 4 صفوف: شريط تحليل علوي مخصص (لا يغطي الشموع) + شارت السعر + الفوليوم + RSI
-    inner = outer_slot.subgridspec(4, 1, height_ratios=[0.78, 3.8, 0.75, 1.05], hspace=0.04)
-    ax_info = fig.add_subplot(inner[0])
-    ax = fig.add_subplot(inner[1])
-    ax_vol = fig.add_subplot(inner[2], sharex=ax)
-    ax_rsi = fig.add_subplot(inner[3], sharex=ax)
-
-    # شريط المعلومات العلوي (خارج منطقة الشموع تماماً)
-    ax_info.set_facecolor("#111827")
-    for spine in ax_info.spines.values():
-        spine.set_color("#374151")
-        spine.set_linewidth(0.8)
-    ax_info.set_xticks([])
-    ax_info.set_yticks([])
-
-    r1, r2 = resistances[0], resistances[-1]
-    s1 = supports[0]
-    s2 = supports[1] if len(supports) > 1 else supports[0]
-    trend_en = "Bullish rebound after Breakout" if breakout_pt else ("Bullish above support" if last_close >= s1 else "Bearish below resistance")
-    outlook_en = f"Positive if holding above {s1:.2f}" if last_close >= s1 else f"Cautious below {r1:.2f}"
-    live_tag = f" [{live_tag_str}]" if live_tag_str else ""
-
-    ax_info.text(
-        0.015, 0.68,
-        f"{ticker} · ({cfg['label']}){live_tag}   O:{last_open:.2f}  H:{last_high:.2f}  L:{last_low:.2f}  C:{last_close:.2f}  ({chg_val:+.2f} / {chg_pct:+.2f}%)",
-        transform=ax_info.transAxes, color="#ffffff", fontsize=9.2, fontweight="bold", va="center", ha="left"
-    )
-    ax_info.text(
-        0.015, 0.28,
-        f"Trend: {trend_en}   |   Outlook: {outlook_en}",
-        transform=ax_info.transAxes, color="#9ca3af", fontsize=8.0, va="center", ha="left"
-    )
-    ax_info.text(
-        0.985, 0.68,
-        f"R (Red): {r1:.2f} - {r2:.2f}   |   S (Green): {s1:.2f} - {s2:.2f}",
-        transform=ax_info.transAxes, color="#f3f4f6", fontsize=8.3, fontweight="bold", va="center", ha="right"
-    )
-    ax_info.text(
-        0.985, 0.28,
-        f"Above {last_close:.2f} → {r1:.2f} then {r2:.2f}   |   Below {s1:.2f} → test {s2:.2f}",
-        transform=ax_info.transAxes, color="#d1d5db", fontsize=7.9, va="center", ha="right"
-    )
-
-    for a in (ax, ax_vol, ax_rsi):
-        a.set_facecolor(bg_color)
-        a.grid(color=grid_color, linestyle="-", linewidth=0.5, alpha=0.65, zorder=0)
-        a.tick_params(axis="y", colors=text_color, labelsize=7.5)
-        a.yaxis.tick_right()
-        for spine in a.spines.values():
-            spine.set_color("#1f2937")
-            spine.set_linewidth(0.8)
-
-    plt.setp(ax.get_xticklabels(), visible=False)
-    plt.setp(ax_vol.get_xticklabels(), visible=False)
-
-    # رسم خطوط المقاومة الحمراء في الهامش الأيمن خارج الشموع
-    for lv in resistances:
-        ax.axhline(lv, color=down_color, linestyle="-", linewidth=1.2, alpha=0.9, zorder=1)
-        ax.text(n + 0.5, lv, f" R{lv:.2f}", color=down_color, fontsize=7.8, fontweight="bold", ha="left", va="center", zorder=6)
-
-    # رسم خطوط الدعم الخضراء في الهامش الأيمن خارج الشموع
-    for lv in supports:
-        ax.axhline(lv, color=up_color, linestyle="-", linewidth=1.2, alpha=0.9, zorder=1)
-        ax.text(n + 0.5, lv, f" S{lv:.2f}", color=up_color, fontsize=7.8, fontweight="bold", ha="left", va="center", zorder=6)
-
-    # الشموع اليابانية
-    for i in xs:
-        c_col = up_color if closes[i] >= opens[i] else down_color
-        ax.plot([i, i], [lows[i], highs[i]], color=c_col, linewidth=1.0, zorder=2)
-        b_low = min(opens[i], closes[i])
-        b_h = max(abs(closes[i] - opens[i]), price_range * 0.004)
-        ax.add_patch(Rectangle((i - 0.3, b_low), 0.6, b_h, facecolor=c_col, edgecolor=c_col, zorder=3))
-
-    # خط الاتجاه الهابط الأبيض الواقعي
-    if trendline:
-        x1, y1, x2, y2 = trendline
-        ax.plot([x1, x2], [y1, y2], color="#ffffff", linestyle="-", linewidth=1.6, zorder=4)
-        if breakout_pt:
-            bx, by = breakout_pt
-            ax.annotate(
-                "Breakout", xy=(bx, by), xytext=(bx + 2.5, by),
-                color="#e5e7eb", fontsize=7.2, fontweight="bold", va="center",
-                arrowprops=dict(arrowstyle="->", color="#e5e7eb", lw=0.9), zorder=5
-            )
-
-    ax.set_xlim(-1, n + 7)
-    ax.set_ylim(min(price_min, min(supports)) - price_range * 0.08, max(price_max, max(resistances)) + price_range * 0.12)
-
-    vol_colors = [up_color if closes[i] >= opens[i] else down_color for i in xs]
-    ax_vol.bar(xs, volumes, color=vol_colors, width=0.6, alpha=0.55, zorder=2)
-    ax_vol.set_yticks([])
-
-    ax_rsi.plot(xs, rsi_vals, color="#3b82f6", linewidth=1.2, zorder=3)
-    ax_rsi.axhline(70, color=down_color, linestyle=":", linewidth=0.7, alpha=0.7)
-    ax_rsi.axhline(30, color=up_color, linestyle=":", linewidth=0.7, alpha=0.7)
-    ax_rsi.set_ylim(0, 100)
-    ax_rsi.set_yticks([30, 50, 70])
-    ax_rsi.text(0.01, 0.85, f"RSI (14)  {last_rsi:.2f}", transform=ax_rsi.transAxes, color="#60a5fa", fontsize=7.5, fontweight="bold", va="top", ha="left")
-
-    step = max(1, n // 7)
-    tick_idx = xs[::step]
-    fmt = "%m/%d %H:%M" if cfg["label"] in ("1H", "4H") else "%d %b"
-    ax_rsi.set_xticks(tick_idx)
-    ax_rsi.set_xticklabels([df.index[i].strftime(fmt) for i in tick_idx], color=text_color, fontsize=7.5)
-    return True
-
-
-def generate_combined_ai_charts(ticker):
-    ai_tfs = [
-        {"label": "1H",     "period": "1mo", "interval": "60m", "resample": None, "bars": 85},
-        {"label": "4H",     "period": "3mo", "interval": "60m", "resample": "4h", "bars": 85},
-        {"label": "Weekly", "period": "2y",  "interval": "1wk", "resample": None, "bars": 85},
-    ]
-    live_p, live_tag_str = fetch_true_prepost_price(ticker)
-
-    fig = plt.figure(figsize=(12.2, 16.5), dpi=135)
-    fig.patch.set_facecolor("#0b0f19")
-    outer = GridSpec(3, 1, figure=fig, hspace=0.14)
-
-    drawn_count = 0
-    for idx, cfg in enumerate(ai_tfs):
-        try:
-            if _draw_single_ai_panel(fig, outer[idx], ticker, cfg, live_p, live_tag_str):
-                drawn_count += 1
-        except Exception as e:
-            print(f"⚠️ خطأ في رسم شارت {cfg['label']} لـ {ticker}: {e}")
-
-    if drawn_count == 0:
-        plt.close(fig)
-        return None
-
-    fig.subplots_adjust(left=0.025, right=0.925, top=0.985, bottom=0.025)
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", facecolor="#0b0f19")
-    plt.close(fig)
-    buf.seek(0)
-    return buf
-# =====================================================================
-
-
 def to_float(value):
     if value is None:
         return None
@@ -872,8 +535,7 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
 
         message_lines.extend([
             f"\n📄 <b>آخر إفصاحات SEC</b>",
-            f"{sec_summary}\n",
-            f"🤖 <a href='{ai_bot_url}'>تحليل AI</a> · 📈 <a href='{tv_url}'>TradingView</a> · 🏛️ <a href='{html.escape(sec_page_url)}'>SEC</a>",
+            f"{sec_summary}",
         ])
 
         message = "\n".join(message_lines)
@@ -890,13 +552,6 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
         }
 
         if send_telegram_message(message, parse_mode="HTML", reply_markup=reply_markup):
-            try:
-                chart_buf = generate_combined_ai_charts(ticker)
-                if chart_buf:
-                    send_telegram_photo(chart_buf, caption="", reply_markup=reply_markup)
-            except Exception as e:
-                print(f"⚠️ تعذر إرسال شارت AI لـ {ticker}: {e}")
-
             stock_state[key] = {"price": price, "alert_no": alert_no}
             sent += 1
             if on_sent:
@@ -938,7 +593,7 @@ def get_market_session_and_name():
 
 def filter_signal_stocks(raw_stocks, session_key, positive_only=False, skip_tickers=None):
     skip_tickers = skip_tickers or set()
-    min_volume = get_min_volume(session_name := session_key)
+    min_volume = get_min_volume(session_key)
     valid = []
 
     for stock in raw_stocks:
