@@ -424,26 +424,51 @@ def _draw_single_ai_panel(fig, outer_slot, ticker, cfg, live_p, live_tag_str):
     if not supports:
         supports = [round(price_min, 2)]
 
-    # خط الاتجاه الهابط الأبيض
+    # === خط الاتجاه الهابط الواقعي (يعتمد على القمم المحورية بدون اختراق خاطئ) ===
     trendline = None
     breakout_pt = None
-    idx1 = int(np.argmax(highs))
-    p1_val = float(highs[idx1])
-    search_end = int(n * 0.88)
-    if idx1 + 4 < search_end:
-        slopes = [(float(highs[j]) - p1_val) / (j - idx1) for j in range(idx1 + 3, search_end)]
-        neg_indices = [k for k, s in enumerate(slopes) if s < 0]
-        if neg_indices:
-            best_k = max(neg_indices, key=lambda k: slopes[k])
-            slope = slopes[best_k]
-            end_idx = n - 1
-            end_val = p1_val + slope * (end_idx - idx1)
-            trendline = (idx1, p1_val, end_idx, end_val)
-            for j in range(idx1 + 3, n):
-                line_y = p1_val + slope * (j - idx1)
-                if closes[j] > line_y and closes[j - 1] <= (p1_val + slope * (j - 1 - idx1)):
-                    breakout_pt = (j, float(line_y))
+    pivot_highs = []
+    win_p = 3 if cfg["label"] == "Weekly" else 2
+    for i in range(win_p, n - win_p):
+        if highs[i] == max(highs[i - win_p : i + win_p + 1]):
+            pivot_highs.append((i, float(highs[i])))
+
+    best_score = -1
+    best_line = None
+    for a in range(len(pivot_highs)):
+        i1, y1 = pivot_highs[a]
+        for b in range(a + 1, len(pivot_highs)):
+            i2, y2 = pivot_highs[b]
+            if i2 - i1 < 4 or y2 >= y1:
+                continue  # نريد ترند هابط حقيقي فقط
+            slope = (y2 - y1) / (i2 - i1)
+            broken_inside = False
+            touches = 0
+            tol = price_range * 0.03
+            for j in range(i1, i2 + 1):
+                line_y = y1 + slope * (j - i1)
+                if closes[j] > line_y + tol:
+                    broken_inside = True
                     break
+                if abs(highs[j] - line_y) <= tol:
+                    touches += 1
+            if broken_inside:
+                continue
+            score = (touches * 10) + i2
+            if score > best_score:
+                best_score = score
+                best_line = (i1, y1, slope)
+
+    if best_line:
+        i1, y1, slope = best_line
+        end_idx = n - 1
+        end_val = y1 + slope * (end_idx - i1)
+        trendline = (i1, y1, end_idx, end_val)
+        for j in range(i1 + 3, n):
+            line_y = y1 + slope * (j - i1)
+            if closes[j] > line_y and closes[j - 1] <= (y1 + slope * (j - 1 - i1)):
+                breakout_pt = (j, float(line_y))
+                break
 
     bg_color = "#0b0f19"
     grid_color = "#1c2230"
@@ -503,7 +528,6 @@ def _draw_single_ai_panel(fig, outer_slot, ticker, cfg, live_p, live_tag_str):
             spine.set_color("#1f2937")
             spine.set_linewidth(0.8)
 
-    # إخفاء أرقام المحور الأفقي عن شارت السعر والفوليوم
     plt.setp(ax.get_xticklabels(), visible=False)
     plt.setp(ax_vol.get_xticklabels(), visible=False)
 
@@ -525,7 +549,7 @@ def _draw_single_ai_panel(fig, outer_slot, ticker, cfg, live_p, live_tag_str):
         b_h = max(abs(closes[i] - opens[i]), price_range * 0.004)
         ax.add_patch(Rectangle((i - 0.3, b_low), 0.6, b_h, facecolor=c_col, edgecolor=c_col, zorder=3))
 
-    # خط الاتجاه الهابط الأبيض
+    # خط الاتجاه الهابط الأبيض الواقعي
     if trendline:
         x1, y1, x2, y2 = trendline
         ax.plot([x1, x2], [y1, y2], color="#ffffff", linestyle="-", linewidth=1.6, zorder=4)
@@ -823,6 +847,7 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
         rel_vol = str(stock.get("revol", "")).strip() or str(stock.get("rel_volume", "")).strip() or str(stock.get("relvolume", "")).strip()
         float_val = str(stock.get("float", "")).strip()
 
+        ai_bot_url = f"https://t.me/maindash1bot?start={ticker}"
         tv_url = f"https://www.tradingview.com/chart/?symbol={ticker}"
         sec_page_url = f"https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK={cik_val or ticker}&type=&dateb=&owner=include&count=40"
 
@@ -848,18 +873,27 @@ def send_stock_cards(session_name, stocks, signal_label, stock_state, positive_o
         message_lines.extend([
             f"\n📄 <b>آخر إفصاحات SEC</b>",
             f"{sec_summary}\n",
-            f"📈 <a href='{tv_url}'>TradingView</a>",
-            f"🏛️ <a href='{html.escape(sec_page_url)}'>SEC</a>",
+            f"🤖 <a href='{ai_bot_url}'>تحليل AI</a> · 📈 <a href='{tv_url}'>TradingView</a> · 🏛️ <a href='{html.escape(sec_page_url)}'>SEC</a>",
         ])
 
         message = "\n".join(message_lines)
+        reply_markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "🤖 تحليل AI", "url": ai_bot_url},
+                    {"text": "📈 TradingView", "url": tv_url},
+                ],
+                [
+                    {"text": "🏛️ صفحة SEC", "url": sec_page_url},
+                ],
+            ]
+        }
 
-        if send_telegram_message(message, parse_mode="HTML"):
-            # إضافة فقط: إرسال شارتات AI الثلاثة (1H + 4H + Weekly) مجمعة في صورة واحدة (Pop)
+        if send_telegram_message(message, parse_mode="HTML", reply_markup=reply_markup):
             try:
                 chart_buf = generate_combined_ai_charts(ticker)
                 if chart_buf:
-                    send_telegram_photo(chart_buf, caption="")
+                    send_telegram_photo(chart_buf, caption="", reply_markup=reply_markup)
             except Exception as e:
                 print(f"⚠️ تعذر إرسال شارت AI لـ {ticker}: {e}")
 
@@ -994,7 +1028,7 @@ def build_summary_report(session_key, session_title, signals_data, state):
     header = f"⏱️ <b>{session_title} · آخر 3 دقائق · {time_sa} بتوقيت السعودية</b>"
     send_telegram_message(header)
 
-    # إرسال كل سهم لوحده مع الزرين
+    # إرسال كل سهم لوحده مع زر AI و TradingView
     for idx, item in enumerate(top_20, 1):
         t = item["ticker"]
         ch_str = item["change_str"]
@@ -1003,11 +1037,14 @@ def build_summary_report(session_key, session_title, signals_data, state):
 
         text = f"{idx}. <b>{t}</b> {ch_str} · ${item['price']:.2f}{new_mark}"
 
+        ai_bot_url = f"https://t.me/maindash1bot?start={t}"
+        tv_url = f"https://www.tradingview.com/chart/?symbol={t}"
+
         reply_markup = {
             "inline_keyboard": [
                 [
-                    {"text": "تحليل البوت", "url": f"https://t.me/maindash1bot?start={t}"},
-                    {"text": "TradingView", "url": f"https://www.tradingview.com/chart/?symbol={t}"}
+                    {"text": "🤖 تحليل AI", "url": ai_bot_url},
+                    {"text": "TradingView", "url": tv_url},
                 ]
             ]
         }
